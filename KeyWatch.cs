@@ -594,6 +594,7 @@ namespace Fs22KeyWatch
         public int Physical = -1;
         public int Logical = -1;
         public int Usage = -1;
+        public int MaxButton = -1;
         public string Label = "";
         public bool HasMapping;
         public string FsInput = "";
@@ -615,6 +616,7 @@ namespace Fs22KeyWatch
         private static bool _dumpOnly;
         private static bool _layoutOnly;
         private static bool _showMouseWheel;
+        private static bool _showMouseClicks;
 
         private static readonly BindingStore Bindings = new BindingStore();
         private static List<DeviceMap> _deviceMaps = new List<DeviceMap>();
@@ -675,6 +677,8 @@ namespace Fs22KeyWatch
                     case "-dump": _dumpOnly = true; break;
                     case "-layout": _layoutOnly = true; break;
                     case "-mousewheel": _showMouseWheel = true; break;
+                    case "-mouseclicks": _showMouseClicks = true; break;
+                    case "-mouse": _showMouseWheel = true; _showMouseClicks = true; break;
                     case "-help":
                     case "-h":
                         PrintUsage();
@@ -688,6 +692,8 @@ namespace Fs22KeyWatch
 
             Directory.CreateDirectory(_outDir);
             Console.OutputEncoding = Encoding.UTF8;
+            try { Console.Title = "FS22 KeyWatch"; }
+            catch { }
 
             try
             {
@@ -701,6 +707,13 @@ namespace Fs22KeyWatch
             }
 
             _deviceMaps = DeviceMap.LoadAll(_devicesDir);
+            string manualDir = Path.Combine(Path.GetDirectoryName(_devicesDir), "inputDevicesManual");
+            if (Directory.Exists(manualDir))
+            {
+                List<DeviceMap> manual = DeviceMap.LoadAll(manualDir);
+                manual.AddRange(_deviceMaps);
+                _deviceMaps = manual;
+            }
             LoadIgnoreList();
             EnumerateHidDevices();
 
@@ -731,7 +744,8 @@ namespace Fs22KeyWatch
                     "  fs " + (h.FsDeviceAttr != null ? h.FsDeviceAttr.Substring(0, Math.Min(12, h.FsDeviceAttr.Length)) + "..." : "(not in xml)"));
             }
             if (!_includeInjected) Console.WriteLine("  injected input is ignored");
-            if (!_showMouseWheel) Console.WriteLine("  mouse wheel is hidden  (use -mousewheel to show it)");
+            if (!_showMouseClicks) Console.WriteLine("  mouse clicks are hidden  (use -mouseclicks or -mouse to show)");
+            if (!_showMouseWheel) Console.WriteLine("  mouse wheel is hidden    (use -mousewheel or -mouse to show)");
             if (IgnoredInputs.Count > 0)
             {
                 foreach (KeyValuePair<string, HashSet<string>> kv in IgnoredInputs)
@@ -763,7 +777,7 @@ namespace Fs22KeyWatch
 
         private static void PrintUsage()
         {
-            Console.WriteLine("FS22KeyWatch [-bindings path] [-devices dir] [-out dir] [-seconds N | -minutes N] [-dump] [-layout] [-injected] [-mousewheel] [-debug]");
+            Console.WriteLine("FS22KeyWatch [-bindings path] [-devices dir] [-out dir] [-seconds N | -minutes N] [-dump] [-layout] [-injected] [-mouse] [-mouseclicks] [-mousewheel] [-debug]");
         }
 
         private static void EnumerateHidDevices()
@@ -994,16 +1008,15 @@ namespace Fs22KeyWatch
 
         private static bool IsIgnored(WatchEvent ev)
         {
-            if (ev.Source == "mouse" && !_showMouseWheel)
-            {
-                if (string.Equals(ev.FsInput, "MOUSE_BUTTON_WHEEL_UP", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(ev.FsInput, "MOUSE_BUTTON_WHEEL_DOWN", StringComparison.OrdinalIgnoreCase)) return true;
-            }
-
             HashSet<string> set;
             if (ev.Source == "mouse")
             {
-                return IgnoredInputs.TryGetValue("MOUSE", out set) && set.Contains(ev.FsInput);
+                if (IgnoredInputs.TryGetValue("MOUSE", out set) && set.Contains(ev.FsInput)) return true;
+
+                bool wheel = string.Equals(ev.FsInput, "MOUSE_BUTTON_WHEEL_UP", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(ev.FsInput, "MOUSE_BUTTON_WHEEL_DOWN", StringComparison.OrdinalIgnoreCase);
+                if (wheel) return !_showMouseWheel;
+                return !_showMouseClicks;
             }
             if (ev.Source == "keyboard")
             {
@@ -1033,6 +1046,33 @@ namespace Fs22KeyWatch
             if (h.Map != null && h.Map.Buttons.TryGetValue(usage - 1, out info))
                 return "BUTTON_" + (info.Logical + 1).ToString(CultureInfo.InvariantCulture);
             return "BUTTON_" + usage.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static int MaxFsButton(HidInfo h)
+        {
+            if (h.Map != null)
+            {
+                int max = 0;
+                foreach (ButtonInfo b in h.Map.Buttons.Values)
+                {
+                    if (b.Logical + 1 > max) max = b.Logical + 1;
+                }
+                if (max > 0) return max;
+            }
+            return h.MaxButtons;
+        }
+
+        private static bool InputsWithinRange(string input, int max)
+        {
+            if (max <= 0) return true;
+            foreach (string token in BindingStore.Tokenize(input))
+            {
+                if (!token.StartsWith("BUTTON_", StringComparison.OrdinalIgnoreCase)) continue;
+                int number;
+                if (!int.TryParse(token.Substring(7), out number)) continue;
+                if (number < 1 || number > max) return false;
+            }
+            return true;
         }
 
         private static void PrintBaselineSummary()
@@ -1460,6 +1500,7 @@ namespace Fs22KeyWatch
             ev.Vid = h.Vid.ToString("X4");
             ev.Pid = h.Pid.ToString("X4");
             ev.Label = "Hat " + HatNames[direction];
+            ev.MaxButton = MaxFsButton(h);
 
             string[] names = new string[HatButtons[direction].Length];
             for (int i = 0; i < names.Length; i++) names[i] = "BUTTON_" + HatButtons[direction][i];
@@ -1505,6 +1546,7 @@ namespace Fs22KeyWatch
             ev.Version = h.Version.ToString("X4");
             ev.Physical = physical;
             ev.Usage = usage;
+            ev.MaxButton = MaxFsButton(h);
 
             ButtonInfo info = null;
             if (h.Map != null)
@@ -1636,6 +1678,8 @@ namespace Fs22KeyWatch
 
                 foreach (BindingEntry candidate in Bindings.MatchChordCandidates(device, ev.FsInput))
                 {
+                    if (!InputsWithinRange(candidate.Input, ev.MaxButton)) continue;
+
                     List<string> tokens = BindingStore.Tokenize(candidate.Input);
                     List<string> missing = new List<string>();
                     foreach (string token in tokens)
@@ -1657,8 +1701,8 @@ namespace Fs22KeyWatch
                     }
                 }
 
-                ev.Bindings = ev.Bindings.FindAll(delegate(BindingEntry b) { return !b.Chord; });
-                ev.BindingsAlt = ev.BindingsAlt.FindAll(delegate(BindingEntry b) { return !b.Chord; });
+                ev.Bindings = ev.Bindings.FindAll(delegate(BindingEntry b) { return !b.Chord && InputsWithinRange(b.Input, ev.MaxButton); });
+                ev.BindingsAlt = ev.BindingsAlt.FindAll(delegate(BindingEntry b) { return !b.Chord && InputsWithinRange(b.Input, ev.MaxButton); });
 
                 ev.ChordCandidates.Sort(delegate(ChordHint a, ChordHint b)
                 {
@@ -1666,6 +1710,11 @@ namespace Fs22KeyWatch
                     if (byCount != 0) return byCount;
                     return string.Compare(a.Binding.Action, b.Binding.Action, StringComparison.OrdinalIgnoreCase);
                 });
+            }
+            else if (ev.Kind == "release")
+            {
+                ev.Bindings = ev.Bindings.FindAll(delegate(BindingEntry b) { return !b.Chord && InputsWithinRange(b.Input, ev.MaxButton); });
+                ev.BindingsAlt = ev.BindingsAlt.FindAll(delegate(BindingEntry b) { return !b.Chord && InputsWithinRange(b.Input, ev.MaxButton); });
             }
 
             if (ev.Kind != "release")

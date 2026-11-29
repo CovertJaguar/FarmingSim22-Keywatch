@@ -23,7 +23,9 @@ Purpose: press a physical key/button, then see exactly what FS22 calls it and wh
 | `-out <dir>` | log folder (default: exe folder) |
 | `-minutes N` / `-seconds N` | auto-stop (0 = never) |
 | `-injected` | also log synthetic input (SendInput/keybd_event) |
-| `-mousewheel` | show mouse wheel events (hidden by default) |
+| `-mouse` | show all mouse input (clicks and wheel are hidden by default) |
+| `-mouseclicks` | show mouse clicks only |
+| `-mousewheel` | show mouse wheel only |
 | `-debug` | dump changed HID reports (id, usages, raw bytes) |
 | `-layout` | print the wheel/joystick map and exit |
 | `-dump` | print devices and exit |
@@ -40,7 +42,8 @@ Purpose: press a physical key/button, then see exactly what FS22 calls it and wh
 * `chord` lines are combinations whose inputs are **all currently held** — the action is live.
 * `chord?` lines list combinations that include the pressed button but still need the named
   input(s); they're sorted by fewest missing inputs and capped at 10.
-* Mouse wheel events are hidden by default (`-mousewheel` to show them).
+* Mouse clicks and mouse wheel events are hidden by default; `-mouse` shows both, or use
+  `-mouseclicks` / `-mousewheel` individually.
 * Wheel buttons use FS's 1-based names: `E1P` (logical 13) is `BUTTON_14`, `E3+` is `BUTTON_25`.
 * Hats are decoded from HID usage 0x39 and reported as `BUTTON_17`/`18`/`19`/`20`
   (up/right/down/left); diagonals show the two buttons together.
