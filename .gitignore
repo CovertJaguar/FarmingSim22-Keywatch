@@ -1,0 +1,18 @@
+# build output
+*.exe
+*.pdb
+
+# runtime output
+events*.log
+console*.log
+last.json
+last.txt
+state.json
+devices.json
+
+# local configuration (contains device IDs)
+ignore.txt
+
+# scratch
+test-*/
+debug-out/

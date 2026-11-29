@@ -1,0 +1,8 @@
+# FS22 KeyWatch ignore list
+# Copy to ignore.txt (gitignored) and edit for your own devices.
+#
+# Format:  VVVV:PPPP  BUTTON_28, BUTTON_29, BUTTON_30
+# Listed inputs are never reported (mode switches, seat sensors, latched toggles, ...).
+#
+# X52 Pro mode switch M1/M2/M3 (one is always on):
+06A3:0762  BUTTON_28, BUTTON_29, BUTTON_30
