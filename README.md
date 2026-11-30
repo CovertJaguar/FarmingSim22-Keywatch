@@ -9,9 +9,9 @@ Purpose: press a physical key/button, then see exactly what FS22 calls it and wh
 ## Run
 
 ```powershell
-.\FS22KeyWatch.exe                 # 60 minutes, console window
-.\FS22KeyWatch.exe -minutes 180
-.\FS22KeyWatch.exe -seconds 20
+.\FS22KeyWatch.exe                 # runs until closed (no time limit)
+.\FS22KeyWatch.exe -minutes 180    # auto-stop after 3 hours
+.\FS22KeyWatch.exe -seconds 20     # short run
 .\FS22KeyWatch.exe -layout         # print physical button -> FS name -> action table, exit
 .\FS22KeyWatch.exe -dump           # print detected devices as JSON, exit
 ```
@@ -21,7 +21,7 @@ Purpose: press a physical key/button, then see exactly what FS22 calls it and wh
 | `-bindings <file>` | inputBinding.xml (default `Q:\Games\FarmingSimulator2022\inputBinding.xml`) |
 | `-devices <dir>` | device mapping folder (default `…\inputDevices_v2`) |
 | `-out <dir>` | log folder (default: exe folder) |
-| `-minutes N` / `-seconds N` | auto-stop (0 = never) |
+| `-minutes N` / `-seconds N` | auto-stop (default: never; 0 = never) |
 | `-injected` | also log synthetic input (SendInput/keybd_event) |
 | `-mouse` | show all mouse input (clicks and wheel are hidden by default) |
 | `-mouseclicks` | show mouse clicks only |
@@ -53,12 +53,18 @@ Purpose: press a physical key/button, then see exactly what FS22 calls it and wh
 * `events.log` – JSON per event: device, label, physical index, `fsInput`, `bindings`, `chords`.
 * `last.json`, `last.txt` – most recent event.
 * `state.json` – inputs currently down; `stuck: true` for anything held since startup.
-* `ignore.txt` – inputs that are never reported, e.g. the X52 mode switch:
+* `ignore.txt` - inputs that are never reported, e.g. the X52 mode switch:
 
   ```
   # VVVV:PPPP  BUTTON_28, BUTTON_29, BUTTON_30
   06A3:0762  BUTTON_28, BUTTON_29, BUTTON_30
   ```
+
+* `problems.log` - transient failures that the watcher recovered from (e.g. it read
+  `inputBinding.xml` while FS22 was rewriting it). Rate-limited to one entry per source per 10s.
+* `crash.log` - written if an unhandled exception still gets through. Include it with any bug report.
+* `diag.log` - memory/handle/event counters every 10 minutes, useful for spotting a leak.
+* `events.log` is rotated to `events_<timestamp>.log` once it passes 32 MB.
 
 ## Notes
 

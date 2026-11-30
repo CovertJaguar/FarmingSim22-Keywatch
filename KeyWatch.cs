@@ -272,16 +272,15 @@ namespace Fs22KeyWatch
 
         public void Load()
         {
-            Entries.Clear();
-            Devices.Clear();
-            DevicePaths.Clear();
-
+            // Parse into temporary collections and swap only on success: FS22 rewrites
+            // inputBinding.xml on exit, so a failed read must keep the last good bindings.
             XmlDocument doc = new XmlDocument();
             doc.Load(FilePath);
 
             XmlNodeList actions = doc.SelectNodes("/inputBinding/actionBinding");
             if (actions == null) throw new InvalidDataException("No actionBinding nodes in " + FilePath);
 
+            List<BindingEntry> entries = new List<BindingEntry>();
             foreach (XmlNode node in actions)
             {
                 XmlAttribute actionAttr = node.Attributes["action"];
@@ -299,7 +298,7 @@ namespace Fs22KeyWatch
                     List<string> tokens = Tokenize(input);
                     if (tokens.Count == 0) continue;
 
-                    Entries.Add(new BindingEntry
+                    entries.Add(new BindingEntry
                     {
                         Action = action,
                         Device = dev,
@@ -310,16 +309,25 @@ namespace Fs22KeyWatch
                 }
             }
 
-            foreach (BindingEntry e in Entries)
+            List<string> devices = new List<string>();
+            Dictionary<string, string> devicePaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (BindingEntry e in entries)
             {
-                if (!Devices.Contains(e.Device)) Devices.Add(e.Device);
+                if (!devices.Contains(e.Device)) devices.Add(e.Device);
             }
 
-            foreach (string dev in Devices)
+            foreach (string dev in devices)
             {
                 string path = DecodeDevicePath(dev);
-                if (path != null) DevicePaths[dev] = path;
+                if (path != null) devicePaths[dev] = path;
             }
+
+            Entries.Clear();
+            Entries.AddRange(entries);
+            Devices.Clear();
+            Devices.AddRange(devices);
+            DevicePaths.Clear();
+            foreach (KeyValuePair<string, string> kv in devicePaths) DevicePaths[kv.Key] = kv.Value;
 
             _stamp = File.GetLastWriteTimeUtc(FilePath);
         }
@@ -611,7 +619,7 @@ namespace Fs22KeyWatch
         private static string _bindingsPath;
         private static string _devicesDir;
         private static string _outDir;
-        private static double _lifetimeSeconds = 3600;
+        private static double _lifetimeSeconds = 0;
         private static bool _includeInjected;
         private static bool _dumpOnly;
         private static bool _layoutOnly;
@@ -639,6 +647,9 @@ namespace Fs22KeyWatch
         private static readonly Dictionary<string, HashSet<string>> DownByDevice = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, DateTime> LastEmit = new Dictionary<string, DateTime>();
         private static readonly object WriteLock = new object();
+        private static readonly Dictionary<string, DateTime> ProblemLogTimes = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static long _eventsEmitted;
+        private static DateTime _lastDiag = DateTime.UtcNow;
 
         private static DateTime _startedAt;
         private static bool _baseline = true;
@@ -653,6 +664,24 @@ namespace Fs22KeyWatch
         private static string StateFile { get { return Path.Combine(_outDir, "state.json"); } }
         private static string InfoFile { get { return Path.Combine(_outDir, "devices.json"); } }
         private static string IgnoreFilePath { get { return Path.Combine(_outDir, "ignore.txt"); } }
+
+        private const long MaxEventsLogBytes = 32L * 1024 * 1024;
+
+        private static void RotateEventsFileIfNeeded()
+        {
+            try
+            {
+                FileInfo info = new FileInfo(EventsFile);
+                if (!info.Exists || info.Length < MaxEventsLogBytes) return;
+
+                string rotated = Path.Combine(_outDir, "events_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".log");
+                File.Move(EventsFile, rotated);
+            }
+            catch
+            {
+                // If rotation fails, keep appending; the next event retries.
+            }
+        }
 
         [STAThread]
         private static int Main(string[] args)
@@ -694,6 +723,19 @@ namespace Fs22KeyWatch
             Console.OutputEncoding = Encoding.UTF8;
             try { Console.Title = "FS22 KeyWatch"; }
             catch { }
+
+            // Keep the long-running watcher alive through transient failures (a locked
+            // inputBinding.xml while FS22 rewrites it, a busy log file, a device error)
+            // and leave a trail when something does go wrong.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
+            {
+                LogCrash("UI thread", e.Exception);
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+            {
+                LogCrash("unhandled", e.ExceptionObject as Exception);
+            };
 
             try
             {
@@ -756,6 +798,19 @@ namespace Fs22KeyWatch
                     Console.WriteLine("  ignored  : " + kv.Key + " -> " + string.Join(", ", buttons));
                 }
             }
+            if (_lifetimeSeconds >= 60.0)
+            {
+                Console.WriteLine("  auto-stop: " + Math.Round(_lifetimeSeconds / 60.0) + " minutes (use -minutes 0 to disable)");
+            }
+            else if (_lifetimeSeconds > 0)
+            {
+                Console.WriteLine("  auto-stop: " + Math.Round(_lifetimeSeconds) + " seconds");
+            }
+            else
+            {
+                Console.WriteLine("  auto-stop: disabled (runs until closed)");
+            }
+
             Console.WriteLine();
             Console.WriteLine("Press keys / wheel buttons. Events go to events.log; press Ctrl+C or close this window to stop.");
             Console.WriteLine("-------------------------------------------------------------------------------");
@@ -947,23 +1002,37 @@ namespace Fs22KeyWatch
             _timer.Interval = 500;
             _timer.Tick += delegate
             {
-                if (_baseline && (DateTime.UtcNow - _startedAt).TotalSeconds >= 2.0)
+                try
                 {
-                    _baseline = false;
-                    PrintBaselineSummary();
+                    if (_baseline && (DateTime.UtcNow - _startedAt).TotalSeconds >= 2.0)
+                    {
+                        _baseline = false;
+                        PrintBaselineSummary();
+                    }
+
+                    if (Bindings.LoadIfChanged())
+                    {
+                        Console.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] reloaded bindings (" + Bindings.Entries.Count + " actions)");
+                    }
+
+                    PollXInput();
+
+                    if ((DateTime.UtcNow - _lastDiag).TotalMinutes >= 10.0)
+                    {
+                        _lastDiag = DateTime.UtcNow;
+                        WriteDiagnostics();
+                    }
+
+                    if (_lifetimeSeconds > 0 && (DateTime.UtcNow - _startedAt).TotalSeconds >= _lifetimeSeconds)
+                    {
+                        Console.WriteLine("Time limit reached, stopping.");
+                        Application.Exit();
+                    }
                 }
-
-                if (Bindings.LoadIfChanged())
+                catch (Exception ex)
                 {
-                    Console.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] reloaded bindings (" + Bindings.Entries.Count + " actions)");
-                }
-
-                PollXInput();
-
-                if (_lifetimeSeconds > 0 && (DateTime.UtcNow - _startedAt).TotalSeconds >= _lifetimeSeconds)
-                {
-                    Console.WriteLine("Time limit reached, stopping.");
-                    Application.Exit();
+                    // FS22 rewrites inputBinding.xml on exit; reading it mid-write must not kill us.
+                    ReportProblem("timer", ex);
                 }
             };
             _timer.Start();
@@ -1242,6 +1311,19 @@ namespace Fs22KeyWatch
 
         private static IntPtr KbHook(int nCode, IntPtr wParam, IntPtr lParam)
         {
+            try
+            {
+                return KbHookCore(nCode, wParam, lParam);
+            }
+            catch (Exception ex)
+            {
+                ReportProblem("keyboard hook", ex);
+                return Native.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+            }
+        }
+
+        private static IntPtr KbHookCore(int nCode, IntPtr wParam, IntPtr lParam)
+        {
             if (nCode >= 0)
             {
                 Native.KBDLLHOOKSTRUCT data = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
@@ -1279,6 +1361,19 @@ namespace Fs22KeyWatch
         }
 
         private static IntPtr MouseHook(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            try
+            {
+                return MouseHookCore(nCode, wParam, lParam);
+            }
+            catch (Exception ex)
+            {
+                ReportProblem("mouse hook", ex);
+                return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+            }
+        }
+
+        private static IntPtr MouseHookCore(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0)
             {
@@ -1353,6 +1448,10 @@ namespace Fs22KeyWatch
                 int count = Marshal.ReadInt32(buffer, rawOffset + 4);
                 if (sizeHid <= 0 || count <= 0) return;
 
+                // Defensive bounds check: never copy past the buffer the OS filled.
+                long needed = (long)rawOffset + 8 + (long)sizeHid * count;
+                if (sizeHid > 8192 || count > 1024 || needed > size) return;
+
                 HidInfo info;
                 if (!HidByHandle.TryGetValue(hDevice.ToInt64(), out info))
                 {
@@ -1378,8 +1477,19 @@ namespace Fs22KeyWatch
                 {
                     byte[] report = new byte[sizeHid];
                     Marshal.Copy(new IntPtr(buffer.ToInt64() + rawOffset + 8 + (long)i * sizeHid), report, 0, sizeHid);
-                    ProcessHidReport(info, report);
+                    try
+                    {
+                        ProcessHidReport(info, report);
+                    }
+                    catch (Exception ex)
+                    {
+                        ReportProblem("hid report", ex);
+                    }
                 }
+            }
+            catch (Exception ex)
+            {
+                ReportProblem("raw input", ex);
             }
             finally
             {
@@ -1730,12 +1840,23 @@ namespace Fs22KeyWatch
             string line;
             BuildOutput(ev, out json, out line);
 
+            _eventsEmitted++;
+
             lock (WriteLock)
             {
-                File.AppendAllText(EventsFile, json + "\r\n", Encoding.UTF8);
-                File.WriteAllText(LastFile, PrettyLast(ev), Encoding.UTF8);
-                File.WriteAllText(LastTxtFile, line, Encoding.UTF8);
-                WriteState();
+                try
+                {
+                    RotateEventsFileIfNeeded();
+                    File.AppendAllText(EventsFile, json + "\r\n", Encoding.UTF8);
+                    File.WriteAllText(LastFile, PrettyLast(ev), Encoding.UTF8);
+                    File.WriteAllText(LastTxtFile, line, Encoding.UTF8);
+                    WriteState();
+                }
+                catch (Exception ex)
+                {
+                    // A locked or full log file must never take the watcher down.
+                    ReportProblem("log write", ex);
+                }
             }
 
             if (ev.Kind != "release")
@@ -2179,6 +2300,60 @@ namespace Fs22KeyWatch
             if (s == null) s = "";
             if (s.Length >= width) return s;
             return s.PadRight(width);
+        }
+
+        private static void WriteDiagnostics()
+        {
+            try
+            {
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.GetCurrentProcess())
+                {
+                    p.Refresh();
+                    string line = string.Format(
+                        "{0:yyyy-MM-dd HH:mm:ss}  events={1}  workingSet={2} MB  private={3} MB  handles={4}  threads={5}{6}",
+                        DateTime.Now, _eventsEmitted,
+                        p.WorkingSet64 / (1024 * 1024),
+                        p.PrivateMemorySize64 / (1024 * 1024),
+                        p.HandleCount, p.Threads.Count, Environment.NewLine);
+
+                    File.AppendAllText(Path.Combine(_outDir, "diag.log"), line, Encoding.UTF8);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void LogCrash(string where, Exception ex)
+        {
+            try
+            {
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + where + Environment.NewLine +
+                              (ex != null ? ex.ToString() : "(no exception object)") +
+                              Environment.NewLine + Environment.NewLine;
+                File.AppendAllText(Path.Combine(_outDir, "crash.log"), line, Encoding.UTF8);
+                Console.Error.WriteLine("[keywatch] " + where + ": " + (ex != null ? ex.Message : "unknown error"));
+            }
+            catch { }
+        }
+
+        private static void ReportProblem(string where, Exception ex)
+        {
+            try
+            {
+                lock (ProblemLogTimes)
+                {
+                    DateTime last;
+                    if (ProblemLogTimes.TryGetValue(where, out last) && (DateTime.UtcNow - last).TotalSeconds < 10) return;
+                    ProblemLogTimes[where] = DateTime.UtcNow;
+                }
+
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + where + ": " +
+                              (ex != null ? ex.ToString() : "unknown error") + Environment.NewLine;
+                File.AppendAllText(Path.Combine(_outDir, "problems.log"), line, Encoding.UTF8);
+                Console.Error.WriteLine("[keywatch] " + where + ": " + (ex != null ? ex.Message : "unknown error"));
+            }
+            catch { }
         }
     }
 
